@@ -103,14 +103,16 @@ void LelyDriverBridge::OnState(canopen::NmtState state) noexcept
 void LelyDriverBridge::OnBoot(canopen::NmtState st, char es, const ::std::string & what) noexcept
 {
   FiberDriver::OnBoot(st, es, what);
+  std::unique_lock<std::mutex> lck(boot_mtex);
+  // Under boot_mtex, so wait_for_boot() sees booted and boot_done_ change together.
   if (es == 0)
   {
     booted.store(true);
   }
-  std::unique_lock<std::mutex> lck(boot_mtex);
   this->boot_state = st;
   this->boot_status = es;
   this->boot_what = what;
+  this->boot_done_ = true;
   boot_cond.notify_all();
 }
 
@@ -198,7 +200,7 @@ void LelyDriverBridge::OnRpdoWrite(uint16_t idx, uint8_t subidx) noexcept
     }
     default:
       std::cerr << "Unsupported CO_DEFTYPE: " << std::hex << (unsigned int)co_def << std::endl;
-      break;
+      return;
   }
   COData codata = {idx, subidx, data};
 
@@ -221,10 +223,7 @@ void LelyDriverBridge::OnEmcy(uint16_t eec, uint8_t er, uint8_t msef[5]) noexcep
 std::future<bool> LelyDriverBridge::async_sdo_write(COData data)
 {
   std::unique_lock<std::mutex> lck(sdo_mutex);
-  if (running)
-  {
-    sdo_cond.wait(lck);
-  }
+  sdo_cond.wait(lck, [this] { return !running; });
   running = true;
 
   sdo_write_data_promise = std::make_shared<std::promise<bool>>();
@@ -236,6 +235,7 @@ std::future<bool> LelyDriverBridge::async_sdo_write(COData data)
               << " object does not exist" << std::endl;
     this->sdo_write_data_promise->set_value(false);
     this->running = false;
+    this->sdo_cond.notify_one();
     return sdo_write_data_promise->get_future();
   }
   uint8_t co_def = (uint8_t)sub->getType();
@@ -268,14 +268,14 @@ std::future<bool> LelyDriverBridge::async_sdo_write(COData data)
         this->submit_write<float>(data);
         break;
       default:
-        std::cerr << "Unsupported CO_DEFTYPE: " << std::hex << (unsigned int)co_def << std::endl;
-        break;
+        throw lely::canopen::SdoError(
+          this->get_id(), data.index_, data.subindex_, lely::canopen::SdoErrc::TYPE_LEN,
+          "unsupported data type");
     }
   }
-  catch (lely::canopen::SdoError & e)
+  catch (const std::exception &)
   {
-    this->sdo_read_data_promise->set_exception(lely::canopen::make_sdo_exception_ptr(
-      this->get_id(), data.index_, data.subindex_, e.code(), "AsyncUpload"));
+    this->sdo_write_data_promise->set_exception(std::current_exception());
     this->running = false;
     this->sdo_cond.notify_one();
   }
@@ -286,10 +286,7 @@ std::future<bool> LelyDriverBridge::async_sdo_write(COData data)
 std::future<COData> LelyDriverBridge::async_sdo_read(COData data)
 {
   std::unique_lock<std::mutex> lck(sdo_mutex);
-  if (running)
-  {
-    sdo_cond.wait(lck);
-  }
+  sdo_cond.wait(lck, [this] { return !running; });
   running = true;
 
   sdo_read_data_promise = std::make_shared<std::promise<COData>>();
@@ -309,6 +306,7 @@ std::future<COData> LelyDriverBridge::async_sdo_read(COData data)
       this->sdo_read_data_promise->set_exception(std::current_exception());
     }
     this->running = false;
+    this->sdo_cond.notify_one();
     return sdo_read_data_promise->get_future();
   }
   uint8_t co_def = (uint8_t)sub->getType();
@@ -341,14 +339,14 @@ std::future<COData> LelyDriverBridge::async_sdo_read(COData data)
         this->submit_read<float>(data);
         break;
       default:
-        std::cerr << "Unsupported CO_DEFTYPE: " << std::hex << (unsigned int)co_def << std::endl;
-        break;
+        throw lely::canopen::SdoError(
+          this->get_id(), data.index_, data.subindex_, lely::canopen::SdoErrc::TYPE_LEN,
+          "unsupported data type");
     }
   }
-  catch (lely::canopen::SdoError & e)
+  catch (const std::exception &)
   {
-    this->sdo_read_data_promise->set_exception(lely::canopen::make_sdo_exception_ptr(
-      this->get_id(), data.index_, data.subindex_, e.code(), "AsyncUpload"));
+    this->sdo_read_data_promise->set_exception(std::current_exception());
     this->running = false;
     this->sdo_cond.notify_one();
   }
@@ -445,13 +443,22 @@ void LelyDriverBridge::tpdo_transmit(COData data)
         sub->setVal<CO_DEFTYPE_INTEGER32>(val);
         break;
       }
+      case CO_DEFTYPE_REAL32:
+      {
+        float val;
+        std::memcpy(&val, &data.data_, sizeof(float));
+        tpdo_mapped[data.index_][data.subindex_] = val;
+        std::scoped_lock<std::mutex> lck(this->dictionary_mutex_);
+        sub->setVal<CO_DEFTYPE_REAL32>(val);
+        break;
+      }
       default:
         std::cout << "async_pdo_write: id=" << (unsigned int)get_id() << " index=0x" << std::hex
                   << (unsigned int)data.index_ << " subindex=" << (unsigned int)data.subindex_
                   << " type=" << std::hex << (unsigned int)co_def
                   << " data:" << (uint32_t)data.data_
                   << "TYPE NOT IMPLEMENTED - DATA WILL NOT BE WRTITTEN!!" << std::endl;
-        break;
+        return;
     }
     tpdo_mapped[data.index_][data.subindex_].WriteEvent();
     // Reduce the amount of output - this is not needed as it is on every write

@@ -1,3 +1,10 @@
+ament_add_gtest(test_input_checks
+test_input_checks.cpp
+)
+target_link_libraries(test_input_checks
+  node_canopen_cia402_driver
+)
+
 ament_add_gtest(test_driver_component
 test_driver_component.cpp
 )
@@ -5,6 +12,7 @@ target_include_directories(test_driver_component PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../include/
 )
 target_link_libraries(test_driver_component
+  node_canopen_cia402_driver
   ${canopen_interfaces_TARGETS}
   ${sensor_msgs_TARGETS}
   canopen_base_driver::base_driver

@@ -16,6 +16,8 @@
 
 #include "canopen_ros2_control/robot_system.hpp"
 #include <hardware_interface/types/hardware_interface_type_values.hpp>
+#include <stdexcept>
+#include <string>
 
 using namespace canopen_ros2_control;
 
@@ -91,15 +93,34 @@ hardware_interface::CallbackReturn RobotSystem::on_init(
   // Load joint data
   for (auto joint : info_.joints)
   {
-    auto driver_type =
-      config.get_entry<std::string>(joint.parameters["device_name"], "driver").value();
+    auto device_name = joint.parameters.find("device_name");
+    if (device_name == joint.parameters.end() || device_name->second.empty())
+    {
+      RCLCPP_ERROR(
+        robot_system_logger, "No device_name parameter provided for joint '%s'.",
+        joint.name.c_str());
+      return CallbackReturn::ERROR;
+    }
+
+    auto driver_entry = config.get_entry<std::string>(device_name->second, "driver");
+    if (!driver_entry.has_value())
+    {
+      RCLCPP_ERROR(
+        robot_system_logger,
+        "Cannot read a valid 'driver' entry for device '%s' of joint '%s' in bus config '%s'.",
+        device_name->second.c_str(), joint.name.c_str(), bus_config_.c_str());
+      return CallbackReturn::ERROR;
+    }
+
+    auto driver_type = driver_entry.value();
     if (driver_type == "ros2_canopen::Cia402Driver")
     {
       auto data = Cia402Data();
-      if (data.init_data(joint, config.dump_device(joint.parameters["device_name"])))
+      if (!data.init_data(joint, config.dump_device(device_name->second)))
       {
-        robot_motor_data_.push_back(data);
+        return CallbackReturn::ERROR;
       }
+      robot_motor_data_.push_back(data);
     }
     else
     {
@@ -121,15 +142,28 @@ hardware_interface::CallbackReturn RobotSystem::on_configure(
   executor_->add_node(device_container_);
 
   spin_thread_ = std::make_unique<std::thread>(&RobotSystem::spin, this);
-  init_thread_ = std::make_unique<std::thread>(&RobotSystem::initDeviceContainer, this);
-
-  if (init_thread_->joinable())
+  // cancel() is lost if it comes before spin(): clean() would then wait for the thread forever.
+  while (rclcpp::ok() && !executor_->is_spinning())
   {
-    init_thread_->join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  else
+
+  // An exception here would terminate the controller_manager. Fail the transition
+  // instead, so configure can be retried.
+  try
   {
-    RCLCPP_ERROR(robot_system_logger, "Could not join init thread!");
+    initDeviceContainer();
+  }
+  catch (const std::exception & e)
+  {
+    RCLCPP_ERROR(robot_system_logger, "Initialisation failed: %s", e.what());
+    clean();
+    return CallbackReturn::ERROR;
+  }
+  catch (...)
+  {
+    RCLCPP_ERROR(robot_system_logger, "Initialisation failed with an unknown exception");
+    clean();
     return CallbackReturn::ERROR;
   }
   return CallbackReturn::SUCCESS;
@@ -139,7 +173,7 @@ hardware_interface::CallbackReturn RobotSystem::on_activate(
 {
   for (auto & data : robot_motor_data_)
   {
-    if (!data.driver->init_motor())
+    if (!data.driver->init_motor(data.channel))
     {
       RCLCPP_ERROR(robot_system_logger, "Failed to activate '%s'", data.joint_name.c_str());
       return CallbackReturn::FAILURE;
@@ -152,7 +186,7 @@ hardware_interface::CallbackReturn RobotSystem::on_deactivate(
 {
   for (auto & data : robot_motor_data_)
   {
-    if (!data.driver->halt_motor())
+    if (!data.driver->halt_motor(data.channel))
     {
       RCLCPP_ERROR(robot_system_logger, "Failed to deactivate '%s'", data.joint_name.c_str());
       return CallbackReturn::FAILURE;
@@ -173,28 +207,30 @@ hardware_interface::CallbackReturn RobotSystem::on_shutdown(
   return CallbackReturn::SUCCESS;
 }
 
-std::vector<hardware_interface::StateInterface> RobotSystem::export_state_interfaces()
+std::vector<hardware_interface::InterfaceDescription>
+RobotSystem::export_unlisted_state_interface_descriptions()
 {
-  std::vector<hardware_interface::StateInterface> state_interfaces;
+  state_bindings_.clear();
 
   // Iterate over joints in xacro
   for (canopen_ros2_control::Cia402Data & data : robot_motor_data_)
   {
-    data.export_state_interface(state_interfaces);
+    data.export_state_interface(state_bindings_);
   }
-  return state_interfaces;
+  return unlisted_descriptions(state_bindings_, joint_state_interfaces_);
 }
 
-std::vector<hardware_interface::CommandInterface> RobotSystem::export_command_interfaces()
+std::vector<hardware_interface::InterfaceDescription>
+RobotSystem::export_unlisted_command_interface_descriptions()
 {
-  std::vector<hardware_interface::CommandInterface> command_interfaces;
+  command_bindings_.clear();
 
   // Iterate over joints in xacro
   for (canopen_ros2_control::Cia402Data & data : robot_motor_data_)
   {
-    data.export_command_interface(command_interfaces);
+    data.export_command_interface(command_bindings_);
   }
-  return command_interfaces;
+  return unlisted_descriptions(command_bindings_, joint_command_interfaces_);
 }
 
 hardware_interface::return_type RobotSystem::read(
@@ -205,6 +241,10 @@ hardware_interface::return_type RobotSystem::read(
   {
     data.read_state();
   }
+  for (const auto & binding : state_bindings_)
+  {
+    set_state(binding.description.get_name(), *binding.value);
+  }
 
   return hardware_interface::return_type::OK;
 }
@@ -212,6 +252,10 @@ hardware_interface::return_type RobotSystem::read(
 hardware_interface::return_type RobotSystem::write(
   const rclcpp::Time & time, const rclcpp::Duration & period)
 {
+  for (const auto & binding : command_bindings_)
+  {
+    *binding.value = get_command(binding.description.get_name());
+  }
   for (canopen_ros2_control::Cia402Data & data : robot_motor_data_)
   {
     data.write_target();
@@ -235,8 +279,7 @@ hardware_interface::return_type RobotSystem::perform_command_mode_switch(
       });
     if (it != robot_motor_data_.end())
     {
-      it->interfaces_to_start.push_back(
-        hardware_interface::CommandInterface(interface).get_interface_name());
+      it->interfaces_to_start.push_back(interface);
     }
   }
 
@@ -252,8 +295,7 @@ hardware_interface::return_type RobotSystem::perform_command_mode_switch(
       });
     if (it != robot_motor_data_.end())
     {
-      it->interfaces_to_stop.push_back(
-        hardware_interface::CommandInterface(interface).get_interface_name());
+      it->interfaces_to_stop.push_back(interface);
     }
   }
 
@@ -262,6 +304,7 @@ hardware_interface::return_type RobotSystem::perform_command_mode_switch(
   {
     if (!data.perform_switch())
     {
+      for (auto & other : robot_motor_data_) other.interfaces_to_start.clear();
       return hardware_interface::return_type::ERROR;
     }
   }
@@ -286,20 +329,16 @@ void RobotSystem::initDeviceContainer()
       [&data](const std::pair<int, std::shared_ptr<ros2_canopen::CanopenDriverInterface>> & driver)
       { return driver.first == data.node_id; });
 
-    if (driver == drivers.end())
-    {
-      RCLCPP_ERROR(
-        device_container_->get_logger(), "Could not find driver for joint '%s' with node id '%d'",
-        data.joint_name.c_str(), data.node_id);
-      continue;
-    }
-
-    // Allocate driver to joint.
+    // read()/write() dereference data.driver; fail configure instead of crashing later.
     if (
-      device_container_->get_driver_type(driver->first).compare("ros2_canopen::Cia402Driver") == 0)
+      driver == drivers.end() ||
+      device_container_->get_driver_type(driver->first) != "ros2_canopen::Cia402Driver")
     {
-      data.driver = std::static_pointer_cast<ros2_canopen::Cia402Driver>(driver->second);
+      throw std::runtime_error(
+        "No Cia402Driver for joint '" + data.joint_name + "' with node id " +
+        std::to_string(data.node_id));
     }
+    data.driver = std::static_pointer_cast<ros2_canopen::Cia402Driver>(driver->second);
   }
   RCLCPP_INFO(device_container_->get_logger(), "Initialisation successful.");
 }
@@ -313,21 +352,27 @@ void RobotSystem::spin()
 
 void RobotSystem::clean()
 {
-  printf("Cancel exectutor...");
-  executor_->cancel();
-  printf("Join spin thread...");
-  spin_thread_->join();
+  // May run more than once (failed configure, cleanup, shutdown).
+  if (executor_)
+  {
+    executor_->cancel();
+  }
+  if (spin_thread_ && spin_thread_->joinable())
+  {
+    spin_thread_->join();
+  }
 
-  printf("Reset variables...");
   device_container_.reset();
   executor_.reset();
 
-  init_thread_->join();
-  init_thread_.reset();
-
-  executor_.reset();
   spin_thread_.reset();
-  robot_motor_data_.clear();
+
+  // Keep robot_motor_data_: it is filled in on_init() and backs the exported
+  // interfaces. Only drop the drivers, they belong to the device container.
+  for (auto & data : robot_motor_data_)
+  {
+    data.driver.reset();
+  }
 }
 
 #include "pluginlib/class_list_macros.hpp"
